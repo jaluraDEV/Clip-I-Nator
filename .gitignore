@@ -1,0 +1,45 @@
+# Python & virtual environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+
+# Local media, rendered outputs, and working directories
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+*.mp3
+*.wav
+*.m4a
+*.flac
+*.aac
+*.ass
+*.srt
+*.vtt
+*_work/
+*_clean.*
+testvideo/
+plan.json
+
+# Local Whisper / HuggingFace models and caches
+models/
+.cache/
+*.bin
+*.pt
+*.pth
+*.onnx
+*.safetensors
+
+# Local session notes & OS files
+HANDOVER.md
+.DS_Store
+Thumbs.db

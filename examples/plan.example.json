@@ -1,0 +1,25 @@
+{
+  "clips": [
+    {
+      "id": "clip_01_highlight",
+      "title": "Opening Hook & Big Reaction",
+      "start_sec": 120.5,
+      "end_sec": 156.0,
+      "format": "9:16-blur",
+      "subs": true
+    },
+    {
+      "id": "clip_02_montage",
+      "title": "Multi-Segment Montage",
+      "segments": [
+        { "start_sec": 10.0, "end_sec": 18.5 },
+        { "start_sec": 42.0, "end_sec": 55.0 }
+      ],
+      "format": "9:16-crop",
+      "crop_x": 0.5,
+      "subs": true,
+      "highlight_color": "&H0000FFFF",
+      "crossfade_sec": 0.15
+    }
+  ]
+}
