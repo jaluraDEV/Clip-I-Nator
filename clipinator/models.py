@@ -51,6 +51,8 @@ class TranscriptFull(BaseModel):
     language: str
     device_used: str
     compute_type_used: str
+    silence_noise_db: float = -35.0
+    silence_min_duration: float = 0.5
     video: VideoMetadata
     silences: list[SilenceInterval] = Field(default_factory=list)
     audio_peaks: list[AudioPeak] = Field(default_factory=list)

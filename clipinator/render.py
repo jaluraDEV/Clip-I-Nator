@@ -75,23 +75,39 @@ def _build_format_filter(
     raise ValueError(f"Unknown format: {fmt}")
 
 
+def _build_segment_input_args(video_path: Path, segments: list[ClipSegment]) -> list[str]:
+    """Build per-segment fast input-seeking FFmpeg arguments (-ss ... -t ... -i ...)."""
+    resolved = str(video_path.resolve())
+    args: list[str] = []
+    for seg in segments:
+        dur = max(0.05, seg.end_sec - seg.start_sec)
+        args.extend(["-ss", f"{seg.start_sec:.3f}", "-t", f"{dur:.3f}", "-i", resolved])
+    return args
+
+
 def _build_concat_xfade_filter(
     segments: list[ClipSegment],
     crossfade_sec: float,
     has_audio: bool,
+    per_segment_inputs: bool = True,
 ) -> tuple[list[str], str, Optional[str]]:
-    """Build trim + xfade/acrossfade filtergraph for 1 or more segments."""
+    """Build PTS-reset + xfade/acrossfade filtergraph for 1 or more segments."""
     filters: list[str] = []
     for i, seg in enumerate(segments):
-        filters.append(
-            f"[0:v]trim=start={seg.start_sec:.3f}:end={seg.end_sec:.3f},"
-            f"setpts=PTS-STARTPTS[v{i}]"
-        )
-        if has_audio:
+        if per_segment_inputs:
+            filters.append(f"[{i}:v]setpts=PTS-STARTPTS[v{i}]")
+            if has_audio:
+                filters.append(f"[{i}:a]asetpts=PTS-STARTPTS[a{i}]")
+        else:
             filters.append(
-                f"[0:a]atrim=start={seg.start_sec:.3f}:end={seg.end_sec:.3f},"
-                f"asetpts=PTS-STARTPTS[a{i}]"
+                f"[0:v]trim=start={seg.start_sec:.3f}:end={seg.end_sec:.3f},"
+                f"setpts=PTS-STARTPTS[v{i}]"
             )
+            if has_audio:
+                filters.append(
+                    f"[0:a]atrim=start={seg.start_sec:.3f}:end={seg.end_sec:.3f},"
+                    f"asetpts=PTS-STARTPTS[a{i}]"
+                )
 
     if len(segments) == 1:
         return filters, "v0", ("a0" if has_audio else None)
@@ -139,7 +155,10 @@ def snap_segments_to_word_boundaries(
     if transcript is None:
         return segments
 
-    all_words = [w for seg in transcript.segments for w in seg.words]
+    all_words = sorted(
+        (w for seg in transcript.segments for w in seg.words),
+        key=lambda w: (w.start, w.end),
+    )
     if not all_words:
         return segments
 
@@ -209,11 +228,8 @@ def render_clip(
         )
         ass_filename = ass_path.name
 
-    fast_seek_args: list[str] = []
+    input_args = _build_segment_input_args(video_path, segments)
     if len(segments) == 1:
-        seg = segments[0]
-        dur = max(0.05, seg.end_sec - seg.start_sec)
-        fast_seek_args = ["-ss", f"{seg.start_sec:.3f}", "-t", f"{dur:.3f}"]
         filters: list[str] = []
         v_label = "0:v"
         a_label: Optional[str] = "0:a" if has_audio else None
@@ -222,6 +238,7 @@ def render_clip(
             segments=segments,
             crossfade_sec=clip.crossfade_sec,
             has_audio=has_audio,
+            per_segment_inputs=True,
         )
 
     filters.extend(_build_format_filter(v_label, "vfmt", clip.format, clip.crop_x))
@@ -240,9 +257,7 @@ def render_clip(
         "-hide_banner",
         "-loglevel",
         "error",
-        *fast_seek_args,
-        "-i",
-        str(video_path.resolve()),
+        *input_args,
         "-filter_complex",
         filter_complex,
         "-map",
@@ -434,10 +449,12 @@ def _render_keep_chunk(
     has_audio: bool,
     out_path: Path,
 ) -> None:
+    input_args = _build_segment_input_args(video_path, segments)
     filters, v_label, a_label = _build_concat_xfade_filter(
         segments=segments,
         crossfade_sec=crossfade,
         has_audio=has_audio,
+        per_segment_inputs=True,
     )
     cmd = [
         str(ffmpeg),
@@ -445,8 +462,7 @@ def _render_keep_chunk(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-i",
-        str(video_path.resolve()),
+        *input_args,
         "-filter_complex",
         ";".join(filters),
         "-map",

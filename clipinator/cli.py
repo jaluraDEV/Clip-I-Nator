@@ -178,7 +178,15 @@ def clean(
     cached_silences = None
     if transcript_path.is_file():
         t = TranscriptFull.model_validate(json.loads(transcript_path.read_text(encoding="utf-8")))
-        cached_silences = t.silences
+        same_thresh = abs(silence_thresh - t.silence_noise_db) < 1e-6
+        covers_min_dur = min_silence >= (t.silence_min_duration - 1e-6)
+        if same_thresh and covers_min_dur:
+            cached_silences = t.silences
+        else:
+            console.print(
+                f"  [dim]Re-scanning silences (cached: {t.silence_noise_db}dB / min {t.silence_min_duration}s; "
+                f"requested: {silence_thresh}dB / min {min_silence}s)...[/dim]"
+            )
 
     console.print(f"[bold cyan]clip-i-nator clean[/bold cyan] -> {video.name}")
     result_path, keeps, orig_dur = clean_video(

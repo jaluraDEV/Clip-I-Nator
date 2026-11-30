@@ -6,7 +6,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from clipinator.env import get_ffmpeg, get_ffprobe, setup_cuda_dlls
 from clipinator.models import (
@@ -126,51 +126,54 @@ def detect_silences(
     return silences
 
 
+def _find_peaks_from_rms_windows(
+    windows: list[tuple[float, float]],
+    window_sec: float = 1.0,
+    top_percentile_offset_db: float = 6.0,
+) -> list[AudioPeak]:
+    """Identify loud audio intervals from (pts_time, rms_db) windows."""
+    active_rms = sorted(rms for _, rms in windows if rms > -60.0)
+    if not active_rms:
+        return []
+
+    p75_idx = int((len(active_rms) - 1) * 0.75)
+    baseline_db = active_rms[p75_idx]
+    max_rms = active_rms[-1]
+
+    # Compare RMS windows strictly against RMS statistics (avoid Peak-vs-RMS skew)
+    loud_threshold = max(baseline_db + top_percentile_offset_db, max_rms - 6.0)
+    merge_gap = window_sec * 1.2
+
+    peaks: list[AudioPeak] = []
+    for cur_pts, rms in windows:
+        if rms >= loud_threshold:
+            if peaks and cur_pts - peaks[-1].end <= merge_gap:
+                peaks[-1].end = round(cur_pts + window_sec, 3)
+                peaks[-1].max_db = round(max(peaks[-1].max_db, rms), 2)
+            else:
+                peaks.append(
+                    AudioPeak(
+                        start=round(cur_pts, 3),
+                        end=round(cur_pts + window_sec, 3),
+                        max_db=round(rms, 2),
+                    )
+                )
+    return peaks
+
+
 def detect_audio_peaks(
     video_path: Path,
     window_sec: float = 1.0,
     top_percentile_offset_db: float = 6.0,
 ) -> list[AudioPeak]:
-    """Detect loud audio windows (e.g., laughter, shouting) using FFmpeg volumedetect & astats."""
+    """Detect loud audio windows (e.g., laughter, shouting) using fixed-window FFmpeg RMS stats."""
     ffmpeg = get_ffmpeg()
-
-    vol_cmd = [
-        str(ffmpeg),
-        "-hide_banner",
-        "-i",
-        str(video_path),
-        "-af",
-        "volumedetect",
-        "-vn",
-        "-f",
-        "null",
-        "-",
-    ]
-    vol_res = subprocess.run(
-        vol_cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+    n_samples = max(1024, int(round(48000 * window_sec)))
+    filter_graph = (
+        f"aresample=48000,asetnsamples=n={n_samples}:p=0,"
+        "astats=metadata=1:reset=1,"
+        "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-"
     )
-    mean_db = -24.0
-    max_db = -3.0
-    for line in vol_res.stderr.splitlines():
-        if "mean_volume:" in line:
-            try:
-                mean_db = float(line.split("mean_volume:")[1].strip().split()[0])
-            except (ValueError, IndexError):
-                pass
-        elif "max_volume:" in line:
-            try:
-                max_db = float(line.split("max_volume:")[1].strip().split()[0])
-            except (ValueError, IndexError):
-                pass
-
-    # Threshold: notably louder than mean volume, clamped below overall max
-    loud_threshold = max(mean_db + top_percentile_offset_db, max_db - 8.0)
-    loud_threshold = min(loud_threshold, max_db - 1.5)
-
     meta_cmd = [
         str(ffmpeg),
         "-hide_banner",
@@ -178,7 +181,7 @@ def detect_audio_peaks(
         "-i",
         str(video_path),
         "-af",
-        "astats=metadata=1:reset=47,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
+        filter_graph,
         "-vn",
         "-f",
         "null",
@@ -191,7 +194,8 @@ def detect_audio_peaks(
         encoding="utf-8",
         errors="replace",
     )
-    peaks: list[AudioPeak] = []
+
+    windows: list[tuple[float, float]] = []
     cur_pts: Optional[float] = None
     for line in meta_res.stdout.splitlines():
         line = line.strip()
@@ -208,19 +212,13 @@ def detect_audio_peaks(
                 rms = float(val_str)
             except ValueError:
                 continue
-            if rms >= loud_threshold:
-                if peaks and cur_pts - peaks[-1].end <= 1.2:
-                    peaks[-1].end = round(cur_pts + window_sec, 3)
-                    peaks[-1].max_db = round(max(peaks[-1].max_db, rms), 2)
-                else:
-                    peaks.append(
-                        AudioPeak(
-                            start=round(cur_pts, 3),
-                            end=round(cur_pts + window_sec, 3),
-                            max_db=round(rms, 2),
-                        )
-                    )
-    return peaks
+            windows.append((cur_pts, rms))
+
+    return _find_peaks_from_rms_windows(
+        windows,
+        window_sec=window_sec,
+        top_percentile_offset_db=top_percentile_offset_db,
+    )
 
 
 def _format_ts_compact(seconds: float) -> str:
@@ -280,6 +278,58 @@ def _load_whisper_model(model_name: str) -> tuple[object, str, str]:
         return model, "cpu", "int8"
 
 
+def _normalize_transcript_segments(
+    raw_segments: Iterable[object],
+    peaks: list[AudioPeak],
+) -> list[TranscriptSegment]:
+    """Sort Whisper segments chronologically, clamp invalid bounds, and attach pauses/peaks."""
+    entries: list[tuple[float, float, str, list[WordTimestamp]]] = []
+    for seg in raw_segments:
+        seg_start = max(0.0, round(float(getattr(seg, "start")), 3))
+        seg_end = max(seg_start, round(float(getattr(seg, "end")), 3))
+        words: list[WordTimestamp] = []
+        for w in getattr(seg, "words", None) or []:
+            w_start = max(0.0, round(float(getattr(w, "start")), 3))
+            w_end = max(w_start, round(float(getattr(w, "end")), 3))
+            words.append(
+                WordTimestamp(
+                    word=str(getattr(w, "word")),
+                    start=w_start,
+                    end=w_end,
+                    probability=round(float(getattr(w, "probability", 1.0)), 3),
+                )
+            )
+        words.sort(key=lambda w: (w.start, w.end))
+        entries.append((seg_start, seg_end, str(getattr(seg, "text")).strip(), words))
+
+    entries.sort(key=lambda item: (item[0], item[1]))
+
+    segments: list[TranscriptSegment] = []
+    max_prev_end = 0.0
+    for idx, (seg_start, seg_end, text, words) in enumerate(entries, start=1):
+        pause_before = round(max(0.0, seg_start - max_prev_end), 3)
+        overlapping_peaks = [
+            p for p in peaks if p.end >= seg_start and p.start <= seg_end
+        ]
+        is_loud = len(overlapping_peaks) > 0
+        peak_db = max((p.max_db for p in overlapping_peaks), default=None)
+
+        segments.append(
+            TranscriptSegment(
+                id=idx,
+                start=seg_start,
+                end=seg_end,
+                text=text,
+                pause_before_sec=pause_before,
+                is_loud=is_loud,
+                peak_db=peak_db,
+                words=words,
+            )
+        )
+        max_prev_end = max(max_prev_end, seg_end)
+    return segments
+
+
 def prepare_video(
     video_path: Path,
     work_dir: Path,
@@ -306,6 +356,8 @@ def prepare_video(
             log_fn(msg)
 
     normalized_lang = None if (language is None or language.strip().lower() in ("", "auto")) else language.strip()
+    silence_noise_db = -35.0
+    silence_min_duration = 0.5
 
     log("Probing video metadata (ffprobe)...")
     meta = probe_video(video_path)
@@ -314,7 +366,11 @@ def prepare_video(
     peaks: list[AudioPeak] = []
     if meta.has_audio:
         log("Detecting silence intervals (silencedetect)...")
-        silences = detect_silences(video_path)
+        silences = detect_silences(
+            video_path,
+            noise_db=silence_noise_db,
+            min_duration=silence_min_duration,
+        )
         log("Detecting loud audio peaks...")
         peaks = detect_audio_peaks(video_path)
 
@@ -350,41 +406,7 @@ def prepare_video(
         else:
             raise
 
-    segments: list[TranscriptSegment] = []
-    prev_end = 0.0
-    for idx, seg in enumerate(raw_segments_list, start=1):
-        words = [
-            WordTimestamp(
-                word=w.word,
-                start=round(float(w.start), 3),
-                end=round(float(w.end), 3),
-                probability=round(float(getattr(w, "probability", 1.0)), 3),
-            )
-            for w in (seg.words or [])
-        ]
-        seg_start = round(float(seg.start), 3)
-        seg_end = round(float(seg.end), 3)
-        pause_before = round(max(0.0, seg_start - prev_end), 3)
-
-        overlapping_peaks = [
-            p for p in peaks if p.end >= seg_start and p.start <= seg_end
-        ]
-        is_loud = len(overlapping_peaks) > 0
-        peak_db = max((p.max_db for p in overlapping_peaks), default=None)
-
-        segments.append(
-            TranscriptSegment(
-                id=idx,
-                start=seg_start,
-                end=seg_end,
-                text=seg.text.strip(),
-                pause_before_sec=pause_before,
-                is_loud=is_loud,
-                peak_db=peak_db,
-                words=words,
-            )
-        )
-        prev_end = seg_end
+    segments = _normalize_transcript_segments(raw_segments_list, peaks)
 
     detected_lang = getattr(info, "language", None) or normalized_lang or "unknown"
     transcript = TranscriptFull(
@@ -392,6 +414,8 @@ def prepare_video(
         language=detected_lang,
         device_used=device_used,
         compute_type_used=compute_used,
+        silence_noise_db=silence_noise_db,
+        silence_min_duration=silence_min_duration,
         video=meta,
         silences=silences,
         audio_peaks=peaks,

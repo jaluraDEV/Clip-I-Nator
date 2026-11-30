@@ -58,6 +58,7 @@ def collect_clip_words(
         overlap = crossfade_sec if (idx < len(segments) - 1 and crossfade_sec > 0.0) else 0.0
         timeline_offset += max(0.0, seg_dur - overlap)
 
+    mapped.sort(key=lambda w: (w.start, w.end))
     return mapped
 
 
